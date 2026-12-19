@@ -1,24 +1,54 @@
 import {
     App,
-    FuzzySuggestModal,
     Notice,
     Plugin,
     PluginSettingTab,
+    SettingDefinition,
     SettingDefinitionItem,
     TFile,
     TFolder,
     normalizePath,
 } from "obsidian";
 
+type StringListSettingKey = "excludedFolders" | "excludedFiles" | "scanFolders";
+
 interface TaskCheckerSettings {
     excludedFolders: string[];
     excludedFiles: string[];
+    scanFolders: string[];
 }
 
 const DEFAULT_SETTINGS: TaskCheckerSettings = {
     excludedFolders: [],
     excludedFiles: [],
+    scanFolders: [],
 };
+
+const LIST_SETTING_KEYS: readonly StringListSettingKey[] = [
+    "excludedFolders",
+    "excludedFiles",
+    "scanFolders",
+];
+
+function createDefaultSettings(): TaskCheckerSettings {
+    return {
+        excludedFolders: [...DEFAULT_SETTINGS.excludedFolders],
+        excludedFiles: [...DEFAULT_SETTINGS.excludedFiles],
+        scanFolders: [...DEFAULT_SETTINGS.scanFolders],
+    };
+}
+
+function isStringListSettingKey(value: string): value is StringListSettingKey {
+    return (LIST_SETTING_KEYS as readonly string[]).includes(value);
+}
+
+function parseListControlKey(key: string): { list: StringListSettingKey; index: number } | null {
+    const [listKey, indexText, ...rest] = key.split(".");
+    if (rest.length > 0 || !listKey || !indexText || !isStringListSettingKey(listKey) || !/^\d+$/.test(indexText)) {
+        return null;
+    }
+    return { list: listKey, index: Number(indexText) };
+}
 
 const UNCHECKED_TASK_PATTERN = /^\s*- \[ \]/m;
 
@@ -59,23 +89,23 @@ function extractStringArrayLoose(raw: string, key: string): string[] | null {
 }
 
 /**
- * Turns a stored exclusion into a vault-relative path.
- * Older settings used absolute filesystem paths; those are mapped onto
- * a vault file or folder when a matching suffix exists.
+ * Turns a stored path into a vault-relative path using direct path lookups.
+ * Older settings used absolute filesystem paths; those are mapped onto a
+ * vault file or folder when a matching path suffix exists in the vault.
  */
-function toVaultRelativePath(stored: string, knownPaths: string[]): string {
+function toVaultRelativePath(stored: string, pathExists: (path: string) => boolean): string {
     const normalized = normalizePath(stored.replace(/\\/g, "/")).replace(/\/$/, "");
     if (!normalized) {
         return "";
     }
-    if (knownPaths.includes(normalized)) {
+    if (pathExists(normalized)) {
         return normalized;
     }
 
     const parts = normalized.split("/").filter((part) => part.length > 0);
     for (let i = 0; i < parts.length; i++) {
         const candidate = parts.slice(i).join("/");
-        if (knownPaths.includes(candidate)) {
+        if (pathExists(candidate)) {
             return candidate;
         }
     }
@@ -83,18 +113,22 @@ function toVaultRelativePath(stored: string, knownPaths: string[]): string {
     return normalized;
 }
 
-function parseSettings(data: unknown, knownPaths: string[]): TaskCheckerSettings {
+function parseSettings(data: unknown, pathExists: (path: string) => boolean): TaskCheckerSettings {
     const record = isRecord(data) ? data : {};
     const folders = isStringArray(record.excludedFolders) ? record.excludedFolders : [];
     const files = isStringArray(record.excludedFiles) ? record.excludedFiles : [];
+    const scanFolders = isStringArray(record.scanFolders) ? record.scanFolders : [];
 
     return {
         excludedFolders: folders
-            .map((folder) => toVaultRelativePath(folder, knownPaths))
+            .map((folder) => toVaultRelativePath(folder, pathExists))
             .filter((folder) => folder.length > 0),
         excludedFiles: files
-            .map((file) => toVaultRelativePath(file, knownPaths))
+            .map((file) => toVaultRelativePath(file, pathExists))
             .filter((file) => file.length > 0),
+        scanFolders: scanFolders
+            .map((folder) => toVaultRelativePath(folder, pathExists))
+            .filter((folder) => folder.length > 0),
     };
 }
 
@@ -113,18 +147,19 @@ function isExcludedFolder(filePath: string, excludedFolders: string[]): boolean 
 }
 
 /**
- * Scans the vault for notes with incomplete tasks (`- [ ]` at the start of a
- * line, with only whitespace before it) and can write a dated list of
- * wikilinks, or report how many such notes exist.
+ * Scans notes in the configured scan scope (or the whole vault minus
+ * exclusions) for incomplete tasks (`- [ ]` at the start of a line, with only
+ * whitespace before it) and can write a dated list of wikilinks, or report how
+ * many such notes exist. Excluded folders are never traversed or read.
  */
 export default class TaskChecker extends Plugin {
-    settings: TaskCheckerSettings = { ...DEFAULT_SETTINGS };
+    settings: TaskCheckerSettings = createDefaultSettings();
     /** Set when data.json exists but cannot be read; blocks overwriting it. */
     private settingsFileUnreadable = false;
     private saveBlockedNoticeShown = false;
 
     async loadSettings() {
-        const knownPaths = this.app.vault.getAllLoadedFiles().map((file) => file.path);
+        const pathExists = (path: string) => this.app.vault.getAbstractFileByPath(path) !== null;
 
         let loadedData: unknown = null;
         try {
@@ -134,26 +169,27 @@ export default class TaskChecker extends Plugin {
         }
 
         if (loadedData != null) {
-            this.settings = parseSettings(loadedData, knownPaths);
+            this.settings = parseSettings(loadedData, pathExists);
             return;
         }
 
         const raw = await this.readSettingsFile();
         if (raw == null || raw.trim() === "") {
-            this.settings = { ...DEFAULT_SETTINGS };
+            this.settings = createDefaultSettings();
             return;
         }
 
         const folders = extractStringArrayLoose(raw, "excludedFolders") ?? [];
         const files = extractStringArrayLoose(raw, "excludedFiles") ?? [];
-        if (folders.length === 0 && files.length === 0) {
-            this.settings = { ...DEFAULT_SETTINGS };
+        const scanFolders = extractStringArrayLoose(raw, "scanFolders") ?? [];
+        if (folders.length === 0 && files.length === 0 && scanFolders.length === 0) {
+            this.settings = createDefaultSettings();
             this.settingsFileUnreadable = true;
             new Notice("Task Checker: data.json is corrupt. Fix the file, then reload the plugin.");
             return;
         }
 
-        this.settings = parseSettings({ excludedFolders: folders, excludedFiles: files }, knownPaths);
+        this.settings = parseSettings({ excludedFolders: folders, excludedFiles: files, scanFolders }, pathExists);
         await this.saveSettings();
         new Notice("Task Checker repaired your settings file (data.json).");
     }
@@ -182,7 +218,7 @@ export default class TaskChecker extends Plugin {
             await this.loadSettings();
         } catch (error: unknown) {
             console.error("Task Checker: Error loading settings, using defaults", error);
-            this.settings = { ...DEFAULT_SETTINGS };
+            this.settings = createDefaultSettings();
         }
 
         this.addSettingTab(new TaskCheckerSettingTab(this.app, this));
@@ -217,7 +253,7 @@ export default class TaskChecker extends Plugin {
     }
 
     async listFilesWithTasks() {
-        const filesWithTasks = await this.getFilesWithTasks();
+        const filesWithTasks = await this.findFilesWithTasks();
 
         if (filesWithTasks.length === 0) {
             new Notice("No files with tasks found.");
@@ -239,22 +275,51 @@ export default class TaskChecker extends Plugin {
     }
 
     async showTaskCount() {
-        const filesWithTasks = await this.getFilesWithTasks();
+        const filesWithTasks = await this.findFilesWithTasks();
         new Notice(`Total number of files with tasks: ${filesWithTasks.length}`);
     }
 
-    async getFilesWithTasks(): Promise<TFile[]> {
+    private getScanRootFolders(): TFolder[] {
+        if (this.settings.scanFolders.length === 0) {
+            return [this.app.vault.getRoot()];
+        }
+
+        const roots: TFolder[] = [];
+        for (const storedPath of this.settings.scanFolders) {
+            const folderPath = storedPath.replace(/\/+$/, "");
+            const folder = folderPath
+                ? this.app.vault.getFolderByPath(folderPath)
+                : this.app.vault.getRoot();
+            if (folder && !isExcludedFolder(folder.path, this.settings.excludedFolders)) {
+                roots.push(folder);
+            }
+        }
+        return roots;
+    }
+
+    async findFilesWithTasks(): Promise<TFile[]> {
+        const excludedFiles = new Set(this.settings.excludedFiles);
+        const foldersToWalk = this.getScanRootFolders();
+        const candidates = new Map<string, TFile>();
+
+        while (foldersToWalk.length > 0) {
+            const folder = foldersToWalk.pop();
+            if (!folder) {
+                break;
+            }
+            for (const child of folder.children) {
+                if (child instanceof TFolder) {
+                    if (!isExcludedFolder(child.path, this.settings.excludedFolders)) {
+                        foldersToWalk.push(child);
+                    }
+                } else if (child instanceof TFile && child.extension === "md" && !excludedFiles.has(child.path)) {
+                    candidates.set(child.path, child);
+                }
+            }
+        }
+
         const filesWithTasks: TFile[] = [];
-        const markdownFiles = this.app.vault.getMarkdownFiles();
-
-        for (const file of markdownFiles) {
-            if (isExcludedFolder(file.path, this.settings.excludedFolders)) {
-                continue;
-            }
-            if (this.settings.excludedFiles.includes(file.path)) {
-                continue;
-            }
-
+        for (const file of candidates.values()) {
             try {
                 const content = await this.app.vault.cachedRead(file);
                 if (UNCHECKED_TASK_PATTERN.test(content)) {
@@ -269,52 +334,6 @@ export default class TaskChecker extends Plugin {
     }
 }
 
-class FolderPickerModal extends FuzzySuggestModal<TFolder> {
-    private readonly onPick: (folder: TFolder) => void;
-
-    constructor(app: App, onPick: (folder: TFolder) => void) {
-        super(app);
-        this.onPick = onPick;
-        this.setPlaceholder("Select a folder");
-    }
-
-    getItems(): TFolder[] {
-        return this.app.vault
-            .getAllLoadedFiles()
-            .filter((file): file is TFolder => file instanceof TFolder && file.path !== "/");
-    }
-
-    getItemText(folder: TFolder): string {
-        return folder.path;
-    }
-
-    onChooseItem(folder: TFolder): void {
-        this.onPick(folder);
-    }
-}
-
-class FilePickerModal extends FuzzySuggestModal<TFile> {
-    private readonly onPick: (file: TFile) => void;
-
-    constructor(app: App, onPick: (file: TFile) => void) {
-        super(app);
-        this.onPick = onPick;
-        this.setPlaceholder("Select a file");
-    }
-
-    getItems(): TFile[] {
-        return this.app.vault.getMarkdownFiles();
-    }
-
-    getItemText(file: TFile): string {
-        return file.path;
-    }
-
-    onChooseItem(file: TFile): void {
-        this.onPick(file);
-    }
-}
-
 class TaskCheckerSettingTab extends PluginSettingTab {
     plugin: TaskChecker;
 
@@ -323,91 +342,125 @@ class TaskCheckerSettingTab extends PluginSettingTab {
         this.plugin = plugin;
     }
 
-    getSettingDefinitions(): SettingDefinitionItem[] {
-        const folders = this.plugin.settings.excludedFolders;
-        const files = this.plugin.settings.excludedFiles;
+    getControlValue(key: string): unknown {
+        const target = parseListControlKey(key);
+        if (!target) {
+            return super.getControlValue(key);
+        }
+        return this.plugin.settings[target.list][target.index];
+    }
 
+    async setControlValue(key: string, value: unknown): Promise<void> {
+        const target = parseListControlKey(key);
+        if (!target) {
+            await super.setControlValue(key, value);
+            return;
+        }
+        const entries = this.plugin.settings[target.list];
+        if (target.index >= entries.length) {
+            return;
+        }
+        const nextValue = typeof value === "string" ? value.trim() : "";
+        if (nextValue.length === 0) {
+            entries.splice(target.index, 1);
+        } else {
+            entries[target.index] = nextValue;
+        }
+        await this.plugin.saveSettings();
+    }
+
+    getSettingDefinitions(): SettingDefinitionItem[] {
         return [
-            {
-                type: "list" as const,
-                heading: "Excluded folders",
-                emptyState: "No folders excluded.",
-                addItem: {
-                    name: "Add folder",
-                    action: () => {
-                        new FolderPickerModal(this.app, (folder) => {
-                            folders.push(folder.path);
-                            this.persist(true);
-                        }).open();
-                    },
-                },
-                onReorder: (oldIndex: number, newIndex: number) => {
-                    const [moved] = folders.splice(oldIndex, 1);
-                    folders.splice(newIndex, 0, moved);
-                    this.persist(false);
-                },
-                onDelete: (idx: number) => {
-                    folders.splice(idx, 1);
-                    this.persist(true);
-                },
-                items: folders.map((folder) => ({
-                    name: folder || "(no folder selected)",
-                    searchable: false,
-                    action: (el: HTMLElement, index: number) => {
-                        new FolderPickerModal(this.app, (picked) => {
-                            folders[index] = picked.path;
-                            this.persist(true);
-                        }).open();
-                    },
-                })),
-            },
-            {
-                type: "list" as const,
-                heading: "Excluded files",
-                emptyState: "No files excluded.",
-                addItem: {
-                    name: "Add file",
-                    action: () => {
-                        new FilePickerModal(this.app, (file) => {
-                            files.push(file.path);
-                            this.persist(true);
-                        }).open();
-                    },
-                },
-                onReorder: (oldIndex: number, newIndex: number) => {
-                    const [moved] = files.splice(oldIndex, 1);
-                    files.splice(newIndex, 0, moved);
-                    this.persist(false);
-                },
-                onDelete: (idx: number) => {
-                    files.splice(idx, 1);
-                    this.persist(true);
-                },
-                items: files.map((file) => ({
-                    name: file || "(no file selected)",
-                    searchable: false,
-                    action: (el: HTMLElement, index: number) => {
-                        new FilePickerModal(this.app, (picked) => {
-                            files[index] = picked.path;
-                            this.persist(true);
-                        }).open();
-                    },
-                })),
-            },
+            this.buildPathListDefinition(
+                "excludedFolders",
+                "Excluded folders",
+                "No folders excluded.",
+                "Add folder",
+                "Folder",
+                "folder",
+            ),
+            this.buildPathListDefinition(
+                "excludedFiles",
+                "Excluded files",
+                "No files excluded.",
+                "Add file",
+                "File",
+                "file",
+            ),
+            this.buildPathListDefinition(
+                "scanFolders",
+                "Folders to scan",
+                "All folders are scanned except excluded folders.",
+                "Add scan folder",
+                "Folder",
+                "folder",
+            ),
         ];
+    }
+
+    private buildPathListDefinition(
+        list: StringListSettingKey,
+        heading: string,
+        emptyState: string,
+        addLabel: string,
+        itemLabel: string,
+        controlType: "folder" | "file",
+    ): SettingDefinitionItem {
+        const entries = this.plugin.settings[list];
+        return {
+            type: "list" as const,
+            heading,
+            emptyState,
+            addItem: {
+                name: addLabel,
+                action: () => {
+                    entries.push("");
+                    this.update();
+                },
+            },
+            onDelete: (idx: number) => {
+                entries.splice(idx, 1);
+                this.persist();
+            },
+            items: entries.map((entry, index): SettingDefinition => {
+                const base = {
+                    name: entry || `${itemLabel} ${index + 1}`,
+                    searchable: false,
+                };
+                if (controlType === "folder") {
+                    return {
+                        ...base,
+                        control: {
+                            type: "folder",
+                            key: `${list}.${index}`,
+                            defaultValue: "",
+                            placeholder: "Select a folder",
+                        },
+                    };
+                }
+                return {
+                    ...base,
+                    control: {
+                        type: "file",
+                        key: `${list}.${index}`,
+                        defaultValue: "",
+                        placeholder: "Select a file",
+                        filter: (file: TFile) => file.extension === "md",
+                    },
+                };
+            }),
+        };
     }
 
     /**
      * Saves from a void-returning list callback. Obsidian does not await these,
      * so the rejection has to be handled here.
      */
-    private persist(rebuild: boolean): void {
+    private persist(): void {
         this.plugin
             .saveSettings()
             .then(() => {
-                if (rebuild) {
-                    this.update();
-                }
+                this.update();
             })
             .catch((error: unknown) => {
                 console.error("Task Checker: Error saving settings", error);
