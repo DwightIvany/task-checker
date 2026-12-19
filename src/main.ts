@@ -20,6 +20,8 @@ const DEFAULT_SETTINGS: TaskCheckerSettings = {
     excludedFiles: [],
 };
 
+const UNCHECKED_TASK_PATTERN = /^\s*- \[ \]/m;
+
 function isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -111,8 +113,9 @@ function isExcludedFolder(filePath: string, excludedFolders: string[]): boolean 
 }
 
 /**
- * Scans the vault for notes with incomplete tasks (`- [ ]`) and can write
- * a dated list of wikilinks, or report how many such notes exist.
+ * Scans the vault for notes with incomplete tasks (`- [ ]` at the start of a
+ * line, with only whitespace before it) and can write a dated list of
+ * wikilinks, or report how many such notes exist.
  */
 export default class TaskChecker extends Plugin {
     settings: TaskCheckerSettings = { ...DEFAULT_SETTINGS };
@@ -254,7 +257,7 @@ export default class TaskChecker extends Plugin {
 
             try {
                 const content = await this.app.vault.cachedRead(file);
-                if (content.includes("- [ ]")) {
+                if (UNCHECKED_TASK_PATTERN.test(content)) {
                     filesWithTasks.push(file);
                 }
             } catch (error: unknown) {
